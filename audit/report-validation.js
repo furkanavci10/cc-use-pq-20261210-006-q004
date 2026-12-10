@@ -68,6 +68,12 @@ function validateReceipt(platform, row, policy) {
   assert(receipt.expires === receipt.issued + policy.publicLifetime && receipt.expires >= row.to,
     '已过期的回执不能覆盖较晚区间');
   uint(receipt.sourceSequence, 1, 0x7ffffffe, '发布依据序号');
+  if (receipt.offerLine !== null && receipt.offerLine !== undefined) {
+    uint(receipt.offerLine, 1, 8192, '发布请求行号');
+  }
+  if (receipt.ackLine !== null && receipt.ackLine !== undefined) {
+    uint(receipt.ackLine, 1, 8192, '回执行号');
+  }
 }
 
 function validatePort(port, report) {
@@ -144,8 +150,10 @@ function validateCoverage(coverage, end) {
 }
 
 function validateGateway(gateway) {
-  record(gateway, ['sha256', 'requests', 'received', 'retries', 'rejected', 'ignored', 'pending'],
+  record(gateway, ['file', 'sha256', 'requests', 'received', 'retries', 'rejected', 'ignored', 'pending'],
     '报告中的发布渠道');
+  assert(typeof gateway.file === 'string' && gateway.file.length > 0 && gateway.file.length <= 80,
+    '发布渠道来件名称');
   uint(gateway.requests, 0, 8192, '发布请求数');
   uint(gateway.received, 0, gateway.requests, '回执数');
   uint(gateway.retries, 0, 8192 - gateway.received - gateway.requests, '重试数');
@@ -155,9 +163,61 @@ function validateGateway(gateway) {
     '发布回执数量不一致');
 }
 
+function validateReceiptIndex(index) {
+  assert(Array.isArray(index) && index.length <= 16384, '实例回执索引');
+  for (const entry of index) {
+    assert(entry && typeof entry === 'object' && ['offer', 'ack'].includes(entry.kind),
+      '回执索引条目类别');
+    id(entry.id, '索引回执标识');
+    uint(entry.line, 1, 8192, '索引原始行号');
+    assert(typeof entry.effective === 'boolean', '索引生效标记');
+    if (entry.kind === 'offer') {
+      uint(entry.port, 1, 32, '索引枪口编号');
+      uint(entry.version, 1, MAX_TICK, '索引发布版本');
+      uint(entry.tick, 0, MAX_TICK, '索引请求时刻');
+      assert(['free', 'busy', 'offline'].includes(entry.status), '索引公开状态');
+      uint(entry.sourceSequence, 1, 0x7ffffffe, '索引依据序号');
+    } else {
+      uint(entry.tick, 0, MAX_TICK, '索引回执时刻');
+      assert(['applied', 'rejected'].includes(entry.outcome), '索引回执结果');
+    }
+  }
+}
+
+function validateInstances(report) {
+  const instances = report.instances;
+  assert(Array.isArray(instances) && instances.length > 0 && instances.length <= 8, '导航实例列表');
+  const ids = new Set();
+  for (const instance of instances) {
+    record(instance, ['id', 'audience', 'gateway', 'receiptIndex', 'connectorSummary', 'ports'],
+      '报告中的导航实例');
+    id(instance.id, '导航实例');
+    assert(typeof instance.audience === 'string' && instance.audience.trim().length > 0
+      && instance.audience.length <= 64, '导航受众范围');
+    assert(!ids.has(instance.id), '导航实例身份重复');
+    ids.add(instance.id);
+    validateGateway(instance.gateway);
+    validateReceiptIndex(instance.receiptIndex);
+    assert(Array.isArray(instance.ports) && instance.ports.length === report.ports.length,
+      '实例枪口数量');
+    let index = 0;
+    const portIds = new Set();
+    for (const port of instance.ports) {
+      validatePort(port, report);
+      assert(port.index > index && !portIds.has(port.id), '实例枪口身份重复');
+      index = port.index;
+      portIds.add(port.id);
+    }
+    assert(equal(instance.connectorSummary, connectorTotals(instance.ports)),
+      '实例接口归类汇总不一致');
+  }
+  assert(equal(instances[0].gateway, report.gateway) && equal(instances[0].ports, report.ports),
+    '主实例与顶层渠道明细不一致');
+}
+
 export function validateReport(report) {
   record(report, ['schema', 'station', 'boot', 'period', 'policy', 'manifestSha256', 'coverage',
-    'gateway', 'connectorSummary', 'ports'], '复盘内容');
+    'gateway', 'connectorSummary', 'ports', 'instances'], '复盘内容');
   assert(report.schema === 1 && hash(report.manifestSha256), '报告版本或来件摘要');
   id(report.station, '场站');
   uint(report.boot, 1, MAX_TICK, '报告启动代际');
@@ -177,4 +237,5 @@ export function validateReport(report) {
     identities.add(port.id);
   }
   assert(equal(report.connectorSummary, connectorTotals(ports)), '接口类型归类汇总不一致');
+  validateInstances(report);
 }

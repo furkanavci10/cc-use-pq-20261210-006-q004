@@ -61,7 +61,10 @@ export class GatewayReceipts {
   #applied = new Map();
   #offers = new Map();
   #receipts = new Map();
+  #offerLines = new Map();
+  #ackLines = new Map();
   #statuses = [];
+  #index = [];
   #lastTick = 0;
   #retries = 0;
   #ignored = 0;
@@ -92,7 +95,7 @@ export class GatewayReceipts {
     return true;
   }
 
-  add(row) {
+  add(row, line = null) {
     if (row.tick > this.#period.to) {
       throw new Error(`网关记录 ${row.id} 超出复盘截止点`);
     }
@@ -107,27 +110,34 @@ export class GatewayReceipts {
     }
     this.#lastTick = row.tick;
     if (row.kind === 'offer') {
-      this.#offer(row);
+      this.#offer(row, line);
     } else {
-      this.#ack(row);
+      this.#ack(row, line);
     }
   }
 
-  #offer(row) {
+  #offer(row, line) {
     const previous = this.#latestOffer.get(row.port) ?? 0;
     if (row.version <= previous) {
       throw new Error(`枪口 ${row.port} 的发布版本未递增`);
     }
     this.#latestOffer.set(row.port, row.version);
     this.#offers.set(row.id, row);
+    this.#offerLines.set(row.id, line);
+    this.#index.push({
+      kind: 'offer', id: row.id, line, port: row.port, version: row.version,
+      tick: row.tick, status: row.status, sourceSequence: row.sourceSequence,
+    });
   }
 
-  #ack(row) {
+  #ack(row, line) {
     const offer = this.#offers.get(row.id);
     if (!offer || row.tick < offer.tick) {
       throw new Error(`回执 ${row.id} 查不到此前的发布请求`);
     }
     this.#receipts.set(row.id, row);
+    this.#ackLines.set(row.id, line);
+    this.#index.push({ kind: 'ack', id: row.id, line, tick: row.tick, outcome: row.outcome });
     if (row.outcome === 'rejected') {
       this.#rejected++;
       return;
@@ -148,12 +158,20 @@ export class GatewayReceipts {
       expires: offer.tick + this.#lifetime,
       sourceSequence: offer.sourceSequence,
       sourceAssessment: statusAtOffer(offer, this.#origins, this.#maxSilence),
+      offerLine: this.#offerLines.get(offer.id) ?? null,
+      ackLine: line,
     });
   }
 
   finish() {
+    const effectiveIds = new Set(this.#statuses.map((publication) => publication.id));
+    const index = this.#index.map((entry) => ({
+      ...entry,
+      effective: effectiveIds.has(entry.id),
+    }));
     return {
       publications: this.#statuses,
+      index,
       diagnostics: {
         requests: this.#offers.size,
         received: this.#receipts.size,
@@ -181,12 +199,13 @@ export function captureReceipt(text, ports, receiptId) {
   return records;
 }
 
-export async function readGateway(root, manifest, origins) {
-  const bytes = await readDeclared(root, manifest.gateway, MAX_GATEWAY);
+export async function readGateway(root, manifest, origins, declaration = manifest.gateway) {
+  const bytes = await readDeclared(root, declaration, MAX_GATEWAY);
   const gateway = new GatewayReceipts(manifest, origins);
   const ports = new Set(manifest.ports.map(({ index }) => index));
-  for (const { message } of rows(utf8(bytes, '发布回执'), ports)) {
-    gateway.add(message);
+  for (const { message, line } of rows(utf8(bytes, '发布回执'), ports)) {
+    gateway.add(message, line);
   }
-  return { sha256: manifest.gateway.sha256, ...gateway.finish() };
+  const finished = gateway.finish();
+  return { file: declaration.file, sha256: declaration.sha256, ...finished };
 }

@@ -10,8 +10,11 @@ const HASH = /^[a-f0-9]{64}$/;
 
 export const MAX_TICK = 0xffffffff;
 export const MAX_PORTS = 32;
+export const MAX_INSTANCES = 8;
 export const MAX_FILE = 2 * 1024 * 1024;
 export const MAX_GATEWAY = 1024 * 1024;
+export const DEFAULT_INSTANCE_ID = 'default';
+export const DEFAULT_AUDIENCE = '默认导航实例受众';
 
 export function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
@@ -104,7 +107,22 @@ function descriptor(object, context, files) {
 }
 
 export function parseManifest(value) {
-  record(value, ['schema', 'station', 'boot', 'period', 'ports', 'snapshots', 'gateway', 'policy'], '场站采集声明');
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('场站采集声明必须是对象');
+  }
+  const baseKeys = ['schema', 'station', 'boot', 'period', 'ports', 'snapshots', 'policy'];
+  const allowedKeys = new Set([...baseKeys, 'gateway', 'instances', 'gateways', 'channels',
+    'gatewayId', 'gatewayAudience']);
+  for (const key of Object.keys(value)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(`场站采集声明含未知字段 ${key}`);
+    }
+  }
+  for (const key of baseKeys) {
+    if (!Object.hasOwn(value, key)) {
+      throw new Error('场站采集声明字段不符合协议');
+    }
+  }
   if (value.schema !== 1) {
     throw new Error('不支持的场站采集声明版本');
   }
@@ -136,12 +154,82 @@ export function parseManifest(value) {
   for (const snapshot of value.snapshots) {
     descriptor(snapshot, '环快照', files);
   }
-  descriptor(value.gateway, '发布回执', files);
+  const instanceList = value.instances ?? value.gateways ?? value.channels;
+  if (instanceList !== undefined) {
+    if (value.gateway !== undefined || value.gatewayId !== undefined
+        || value.gatewayAudience !== undefined) {
+      throw new Error('多导航实例声明不能再同时声明顶层 gateway');
+    }
+    if (!Array.isArray(instanceList) || !instanceList.length
+        || instanceList.length > MAX_INSTANCES) {
+      throw new Error('导航实例数量须在 1 到 8 之间');
+    }
+    const instanceIds = new Set();
+    const normalized = [];
+    for (const entry of instanceList) {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+        throw new Error('导航实例声明必须是对象');
+      }
+      for (const key of Object.keys(entry)) {
+        if (!['id', 'instance', 'name', 'audience', 'label', 'scope', 'gateway'].includes(key)) {
+          throw new Error('导航实例字段不符合协议');
+        }
+      }
+      const instanceId = entry.id ?? entry.instance ?? entry.name;
+      const audience = entry.audience ?? entry.label ?? entry.scope;
+      if (instanceId === undefined || audience === undefined || entry.gateway === undefined) {
+        throw new Error('导航实例声明须包含 id、audience、gateway');
+      }
+      id(instanceId, '导航实例');
+      if (instanceIds.has(instanceId)) {
+        throw new Error(`导航实例标识 ${instanceId} 重复`);
+      }
+      instanceIds.add(instanceId);
+      if (typeof audience !== 'string' || !audience.trim() || audience.length > 64) {
+        throw new Error(`导航实例 ${instanceId} 的受众范围标识无效`);
+      }
+      descriptor(entry.gateway, `导航实例 ${instanceId} 的发布回执`, files);
+      normalized.push({ id: instanceId, audience, gateway: entry.gateway });
+    }
+    // 归一化为规范形式，后续复盘与报告校验只读取 instances。
+    value.instances = normalized;
+    delete value.gateways;
+    delete value.channels;
+  } else {
+    if (value.gateway === undefined) {
+      throw new Error('采集声明必须提供顶层 gateway 或 instances');
+    }
+    descriptor(value.gateway, '发布回执', files);
+    if (value.gatewayId !== undefined) {
+      id(value.gatewayId, '主导航实例');
+    }
+    if (value.gatewayAudience !== undefined
+        && (typeof value.gatewayAudience !== 'string' || !value.gatewayAudience.trim()
+          || value.gatewayAudience.length > 64)) {
+      throw new Error('主导航受众范围标识无效');
+    }
+  }
   record(value.policy, ['maxSilence', 'idleConfirm', 'publicLifetime'], '服务策略');
   uint(value.policy.maxSilence, 2, 60000, '最长采样间隔');
   uint(value.policy.idleConfirm, 1, value.policy.maxSilence - 1, '空闲确认时长');
   uint(value.policy.publicLifetime, 1, 3600000, '对外状态有效期');
   return value;
+}
+
+// 归一化为有序的导航实例渠道：旧包的顶层 gateway 视为 id=default 的单一实例。
+export function channelDeclarations(manifest) {
+  if (Array.isArray(manifest.instances) && manifest.instances.length) {
+    return manifest.instances.map((entry) => ({
+      id: entry.id,
+      audience: entry.audience,
+      gateway: entry.gateway,
+    }));
+  }
+  return [{
+    id: manifest.gatewayId ?? DEFAULT_INSTANCE_ID,
+    audience: manifest.gatewayAudience ?? DEFAULT_AUDIENCE,
+    gateway: manifest.gateway,
+  }];
 }
 
 export async function loadManifest(root) {

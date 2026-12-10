@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compileController, makeStation } from './station.js';
+import { runGrayChecks } from './gray.js';
 
 function cli(...args) {
   const result = spawnSync(process.execPath, ['bin/station-audit.js', ...args], {
@@ -40,11 +41,13 @@ try {
   const recovered = cli('summary', repaired);
   assert.equal(recovered.controller.missing, 0);
   assert.equal(recovered.controller.unusableCopies[0].reason, 'torn-slot');
+  const gray = await runGrayChecks(work, executable);
   console.log(JSON.stringify({
     confirmed: visible,
     uncertain: unavailable,
     recovered: { missing: recovered.controller.missing, candidates: recovered.controller.committed },
     verified: receipt.sha256,
+    grayDualInstance: gray,
   }, null, 2));
 } finally {
   await rm(work, { recursive: true, force: true });

@@ -82,6 +82,8 @@ export function reconcile(siteSegments, platformSegments, period) {
           expires: publication.expires,
           sourceSequence: publication.sourceSequence,
           sourceAssessment: publication.sourceAssessment,
+          offerLine: publication.offerLine ?? null,
+          ackLine: publication.ackLine ?? null,
         } : null,
       },
     });

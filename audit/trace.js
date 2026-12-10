@@ -1,7 +1,7 @@
-import { MAX_FILE, MAX_GATEWAY, loadManifest, readDeclared, utf8 } from '../recorder/contract.js';
+import { MAX_FILE, MAX_GATEWAY, channelDeclarations, loadManifest, readDeclared, utf8 } from '../recorder/contract.js';
 import { readSnapshot } from '../recorder/ring.js';
 import { captureReceipt } from '../gateway/receipts.js';
-import { explain } from './inspection.js';
+import { explain, resolveChannel } from './inspection.js';
 
 function physicalRow(record, reference, index) {
   if (!record || record.shaPosition !== reference.offset || record.tick !== reference.tick
@@ -22,10 +22,11 @@ function physicalRow(record, reference, index) {
 }
 
 class CapturedMaterials {
-  constructor(root, manifest, expected) {
+  constructor(root, manifest, expected, gatewayDeclaration) {
     this.root = root;
     this.manifest = manifest;
     this.expected = expected;
+    this.gatewayDeclaration = gatewayDeclaration;
     this.native = new Map();
     this.allowed = new Set(manifest.ports.map(({ index }) => index));
   }
@@ -55,7 +56,7 @@ class CapturedMaterials {
 
   async receipt(reference, port) {
     if (!reference) return null;
-    const bytes = await readDeclared(this.root, this.manifest.gateway, MAX_GATEWAY);
+    const bytes = await readDeclared(this.root, this.gatewayDeclaration, MAX_GATEWAY);
     const records = captureReceipt(utf8(bytes, '发布回执'), this.allowed, reference.id);
     const { offer, ack } = records;
     if (!offer || !ack || ack.message.outcome !== 'applied' || offer.message.port !== port
@@ -64,12 +65,18 @@ class CapturedMaterials {
         || offer.message.sourceSequence !== reference.sourceSequence) {
       throw new Error('报告中的回执引用与原始发布记录不符');
     }
+    if (reference.offerLine && offer.line !== reference.offerLine) {
+      throw new Error('报告中的发布请求行号与原始记录不符');
+    }
+    if (reference.ackLine && ack.line !== reference.ackLine) {
+      throw new Error('报告中的回执行号与原始记录不符');
+    }
     return records;
   }
 }
 
-export async function tracePoint(report, directory, portId, tick) {
-  const point = explain(report, portId, tick);
+export async function tracePoint(report, directory, portId, tick, instanceId) {
+  const point = explain(report, portId, tick, instanceId);
   const { root, manifest, manifestHash } = await loadManifest(directory);
   if (manifestHash !== report.manifestSha256) {
     throw new Error('报告与选择的采集声明不匹配');
@@ -78,7 +85,13 @@ export async function tracePoint(report, directory, portId, tick) {
   if (!port) {
     throw new Error('报告中的枪口未在采集声明中登记');
   }
-  const sources = new CapturedMaterials(root, manifest, report);
+  const { channel } = resolveChannel(report, instanceId);
+  const declaration = channelDeclarations(manifest)
+    .find((candidate) => candidate.id === channel.id);
+  if (!declaration) {
+    throw new Error(`报告实例 ${channel.id} 在采集声明中没有对应的发布来件`);
+  }
+  const sources = new CapturedMaterials(root, manifest, report, declaration.gateway);
   const [frame, prior, publication] = await Promise.all([
     sources.frame(point.site.evidence, port.index),
     sources.frame(point.site.sinceEvidence, port.index),
@@ -93,6 +106,7 @@ export async function tracePoint(report, directory, portId, tick) {
       frame,
       idleSince: prior,
       publication,
+      gatewayFile: declaration.gateway.file,
     },
   };
 }
